@@ -80,5 +80,5 @@ if ($fresh -and $serving) {
     exit 0
 }
 
-Write-Log 'FAIL - see docs/troubleshooting.md; check the task: Get-ScheduledTask -TaskName ''' + $spec.Task + ''''
+Write-Log ('FAIL - check the task: Get-ScheduledTask -TaskName ''' + $spec.Task + ''' ; log: ' + $log)
 exit 1
