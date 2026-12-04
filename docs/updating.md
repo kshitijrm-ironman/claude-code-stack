@@ -174,6 +174,8 @@ To remove it:
 ```powershell
 pip install --upgrade graphifyy
 graphify install --platform windows
+graphify install --platform windows
+Select-String -Path $HOME\.claude\CLAUDE.md -Pattern '@RTK.md'   # must still match
 ```
 
 Re-run `graphify install` after every upgrade: it refreshes
