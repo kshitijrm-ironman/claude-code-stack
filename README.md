@@ -329,6 +329,23 @@ command is the normal path. Output lands in `graphify-out/` in the scanned
 directory — add it to that project's `.gitignore` unless you want the graph
 committed.
 
+### Repo skills (`skills/`)
+
+Skills kept in this repo, linked into `~\.claude\skills` by directory junction, so
+`git pull` updates them on every machine with nothing to re-copy:
+
+```powershell
+git pull
+powershell -ExecutionPolicy Bypass -File .\scripts\install-skills.ps1
+```
+
+Run from a normal (non-admin) PowerShell; junctions need no elevation. Restart
+Claude Code afterwards.
+
+| Skill | What it does |
+|---|---|
+| `desktop-com-automation` | Excel, Word, PowerPoint, Outlook and AutoCAD through COM (xlwings / pywin32). Isolated instances for new work; backup + read-back verification when working on files you have open. Needs `xlwings` and `pywin32` (Anaconda ships both). First run per machine: `python skills\desktop-com-automation\scripts\selftest.py --word`. |
+
 ---
 
 ## Verifying
