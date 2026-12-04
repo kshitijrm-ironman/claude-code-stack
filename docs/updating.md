@@ -241,3 +241,28 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-skills.ps1   # links 
 
 Always dry-run first after pulling. `-WhatIf` prints every intended change without
 making one.
+
+---
+
+## Upgrading pxpipe or Headroom (lessons from the 2026-12-04 fleet sync)
+
+Both proxies run **elevated** (their tasks use RunLevel Highest) and Windows will
+not replace an `.exe` or package folder that a running process holds. So:
+
+1. **Close every Claude Code window**, including background sessions: each one
+   runs its own `headroom.exe mcp serve`, which locks `headroom.exe`. Check
+   nothing is left:
+   `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*headroom*' }`
+2. Open **PowerShell as Administrator**. Stop *all* processes of that proxy:
+   Headroom is two processes (the `headroom.exe` launcher and its `python.exe`
+   child on :8787); stopping only the port owner leaves the launcher holding the exe.
+3. Upgrade: `npm install -g pxpipe-proxy@latest` or
+   `python -m pip install headroom-ai==<version>` (dry run first with `--dry-run`;
+   an elevated pip installs into the system Python, avoiding a user-site copy).
+   Then `python -m pip check`.
+4. `Start-ScheduledTask` the proxy, then `scripts\06-verify-stack.ps1`.
+
+If an install fails, pip/npm roll back on their own; just start the task again.
+For Headroom, the single-package rollback (`pip install headroom-ai==<old>`) is
+safer than `pip install -r <freeze file>` from an admin shell, which would also
+copy user-site packages into the system Python.
