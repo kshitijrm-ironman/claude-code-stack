@@ -113,7 +113,8 @@ if ($existing -and -not $existing.LinkType) {
     Invoke-Change "move original aside to $backup" {
         Move-Item -Path $link -Destination $backup -Force
     } | Out-Null
-    Write-Ok "original preserved at $backup"
+    # Only claim the move happened when it did - a dry run must not report changes.
+    if (-not (Test-DryRun)) { Write-Ok "original preserved at $backup" }
 }
 
 # ---- create the link ---------------------------------------------------

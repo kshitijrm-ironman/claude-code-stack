@@ -167,6 +167,29 @@ foreach ($expected in 'mempalace', 'playwright', 'headroom') {
     else                            { Add-Result 'mcp' $expected 'fail' 'not registered' }
 }
 
+# ---- MemPalace palace ---------------------------------------------------
+# "registered" above only proves the server is in Claude Code's config. A server
+# with no palace database connects fine and remembers nothing, so check for the
+# Chroma store too. Ask mempalace itself where its palace is; fall back to the
+# known default locations (newer versions use ~\.config, older ~\.mempalace).
+Write-Step 'MemPalace palace'
+
+$palaceCandidates = @()
+$asked = python -c "from mempalace.config import MempalaceConfig as C; print(C().palace_path)" 2>$null
+if ($LASTEXITCODE -eq 0 -and $asked) { $palaceCandidates += ("$asked").Trim() }
+$palaceCandidates += (Join-Path $env:USERPROFILE '.config\mempalace\palace')
+$palaceCandidates += (Join-Path $env:USERPROFILE '.mempalace\palace')
+
+$palaceDb = $palaceCandidates |
+            ForEach-Object { Join-Path $_ 'chroma.sqlite3' } |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1
+if ($palaceDb) {
+    Add-Result 'mempalace' 'palace' 'ok' (Split-Path -Parent $palaceDb)
+} else {
+    Add-Result 'mempalace' 'palace' 'warn' "no chroma.sqlite3 in $($palaceCandidates[0]) - run mempalace init, then a first write"
+}
+
 # ---- symlink -----------------------------------------------------------
 Write-Step 'OneDrive memory link'
 
@@ -179,8 +202,15 @@ if (-not $item) {
 } else {
     $tgt = @($item.Target)[0]
     $n   = @(Get-ChildItem $link -Force -ErrorAction SilentlyContinue).Count
-    if ($tgt -eq $d.OneDriveTarget) { Add-Result 'symlink' 'projects' 'ok' "-> $tgt ($n projects)" }
-    else                            { Add-Result 'symlink' 'projects' 'warn' "-> $tgt (expected $($d.OneDriveTarget))" }
+    # Same precedence as step 5: -OneDrivePath passed to install.ps1, then
+    # config\machine.local.ps1 (already merged into Defaults), then the default.
+    $want = $d.OneDriveTarget
+    if ($ctx.ContainsKey('OneDrivePath') -and $ctx['OneDrivePath']) { $want = $ctx['OneDrivePath'] }
+    if (("$tgt").TrimEnd('\') -eq ("$want").TrimEnd('\')) {
+        Add-Result 'symlink' 'projects' 'ok' "-> $tgt ($n projects)"
+    } else {
+        Add-Result 'symlink' 'projects' 'warn' "-> $tgt (expected $want; set OneDriveTarget in config\machine.local.ps1)"
+    }
 }
 
 # ---- report ------------------------------------------------------------
