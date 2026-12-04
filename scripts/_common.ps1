@@ -233,15 +233,34 @@ function Register-StackTask {
 function Get-McpServerNames {
     $cfgPath = Join-Path $env:USERPROFILE '.claude.json'
     if (-not (Test-Path $cfgPath)) { return @() }
+    $text = Get-Content $cfgPath -Raw
+
+    $cfg = $null
+    try { $cfg = $text | ConvertFrom-Json } catch { $cfg = $null }
+    if ($cfg) {
+        if (-not ($cfg.PSObject.Properties.Name -contains 'mcpServers')) { return @() }
+        if (-not $cfg.mcpServers) { return @() }
+        return @($cfg.mcpServers.PSObject.Properties.Name)
+    }
+
+    # Windows PowerShell 5.1's ConvertFrom-Json rejects objects whose keys differ
+    # only by case. Claude Code can record the same folder twice under "projects"
+    # (C:/Windows/system32 and C:/Windows/System32), which made every MCP server
+    # look "not registered". JavaScriptSerializer is case-sensitive, so it reads
+    # the same file; we only need the top-level mcpServers keys from it.
     try {
-        $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
+        Add-Type -AssemblyName System.Web.Extensions
+        $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+        $ser.MaxJsonLength = [int]::MaxValue
+        $obj = $ser.DeserializeObject($text)
+        if ($obj -and $obj.ContainsKey('mcpServers') -and $obj['mcpServers']) {
+            return @($obj['mcpServers'].Keys)
+        }
+        return @()
     } catch {
-        Write-Warn2 "could not parse $cfgPath"
+        Write-Warn2 "could not parse ${cfgPath}: $($_.Exception.Message)"
         return @()
     }
-    if (-not $cfg.PSObject.Properties.Name.Contains('mcpServers')) { return @() }
-    if (-not $cfg.mcpServers) { return @() }
-    return @($cfg.mcpServers.PSObject.Properties.Name)
 }
 
 function Add-McpServer {
