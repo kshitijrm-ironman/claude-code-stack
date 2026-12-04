@@ -312,6 +312,17 @@ Start-Sleep -Seconds 15
 Start-ScheduledTask -TaskName 'Headroom Proxy'
 ```
 
+To **restart** a running proxy (e.g. after upgrading its Python or npm packages),
+`Stop-ScheduledTask` is not enough: the task only runs a launcher, so the old
+process keeps the port and the new copy exits. Use:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\restart-proxy.ps1 -Proxy headroom   # or -Proxy pxpipe
+```
+
+It kills the port owner, starts the task, and passes only if a new process id is
+serving. Results are logged to `%USERPROFILE%\proxy-restart.log`.
+
 ---
 
 ## Plugins and skills
