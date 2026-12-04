@@ -14,8 +14,10 @@
     the caller (e.g. Claude Code, whose own traffic goes through Headroom) loses
     its connection mid-restart.
 
-    Restarting Headroom cuts Claude Code's API path for ~20s. Run it from a
-    plain PowerShell, or from Claude Code as ONE command (never split it).
+    Requires an elevated PowerShell (the proxies run as admin via their
+    scheduled tasks). Restarting Headroom cuts Claude Code's API path for ~20s,
+    so close Claude Code first, or run Claude Code with ANTHROPIC_BASE_URL
+    cleared for that session only.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\scripts\restart-proxy.ps1 -Proxy headroom
@@ -28,6 +30,18 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Both proxy tasks are registered with RunLevel Highest, so the proxies run
+# elevated. A non-elevated shell gets "Access is denied" from Stop-Process and
+# the restart silently does nothing (seen on the Home Desktop). Refuse early.
+$id = [Security.Principal.WindowsIdentity]::GetCurrent()
+$isAdmin = (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    Write-Host '[fail] restart-proxy.ps1 needs an elevated PowerShell: the proxies run as admin.' -ForegroundColor Red
+    Write-Host '       Close Claude Code, open PowerShell as Administrator, run this script, then reopen Claude Code normally.' -ForegroundColor Red
+    exit 2
+}
 
 $spec = @{
     headroom = @{ Port = 8787;  Task = 'Headroom Proxy'; Url = 'http://127.0.0.1:8787/dashboard' }

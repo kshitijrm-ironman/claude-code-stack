@@ -376,3 +376,9 @@ means a family of packages was half-upgraded. Upgrade the whole family to the
 version the newest dependent needs (dry run first: `pip install --dry-run ...`),
 save a rollback with `pip freeze > pip-before.txt`, then restart the proxy with
 `scripts\restart-proxy.ps1` - a running proxy keeps the old modules in memory.
+
+## Terminal fills with `[555;96;23M…` after Claude Code exits
+
+Harmless. Claude Code enables mouse tracking while it runs; if it exits abruptly
+(Ctrl+C twice, killed process) the terminal keeps reporting every mouse movement
+as text. Close that terminal window; a new one starts clean.
