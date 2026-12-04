@@ -41,6 +41,15 @@ Decision order for any app:
    `com_retry` waits and retries; if it still fails, ask the user to press Enter/Esc in Excel.
    Do not loop indefinitely.
 
+## Elevation must match (Mode B and any attach)
+COM cannot cross elevation levels. If Claude Code / the terminal runs as Administrator,
+`attach_running` cannot see Excel, Word or AutoCAD that the user started normally - it
+fails as if the app were not running. Check first:
+`python -c "import ctypes; print(ctypes.windll.shell32.IsUserAnAdmin())"` -> must print 0.
+If it prints 1, tell the user to restart Claude Code from a normal (non-admin) terminal.
+Do not work around it with scheduled tasks or by asking the user to elevate their app.
+(Mode A is unaffected: an isolated instance runs at the script's own level.)
+
 ## Hard rules (all apps)
 - Show the script before running it. Run Python with the interpreter that has xlwings/pywin32
   (check `python -c "import xlwings, win32com"`; Anaconda usually has both).

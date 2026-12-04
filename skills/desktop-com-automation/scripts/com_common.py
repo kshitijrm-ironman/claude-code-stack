@@ -76,14 +76,48 @@ def new_instance(progid: str):
     return app
 
 
+CO_E_CLASSSTRING = -2147221005   # 0x800401F3 "Invalid class string"
+MK_E_UNAVAILABLE = -2147221021   # 0x800401E3 "Operation unavailable"
+
+
+def is_elevated() -> bool:
+    """True when this process runs as Administrator (high integrity)."""
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
 def attach_running(progid: str):
-    """Attach to the user's running instance. Raises if the app is not running."""
+    """Attach to the user's running instance, with an error that says WHY it failed.
+
+    An elevated (Administrator) process cannot see apps the user started normally:
+    GetActiveObject then fails exactly as if the app were not running. Seen with
+    AutoCAD 2020 on 2026-12-04 - both "Invalid class string" and "Operation
+    unavailable" disappeared once the script ran non-elevated.
+    """
     import win32com.client
     try:
         app = win32com.client.GetActiveObject(progid)
     except Exception as exc:
-        raise RuntimeError(f"{progid} is not running; nothing to attach to.") from exc
-    audit("attach_running", progid=progid)
+        hr = getattr(exc, "hresult", None)
+        if hr is None and getattr(exc, "args", None) and isinstance(exc.args[0], int):
+            hr = exc.args[0]
+        hints = []
+        if is_elevated():
+            hints.append("this process is running as Administrator and cannot see apps the "
+                         "user started normally - restart the terminal/Claude Code WITHOUT "
+                         "'Run as administrator'")
+        if hr == MK_E_UNAVAILABLE:
+            hints.append(f"{progid} is not running (or runs at a different elevation level)")
+        elif hr == CO_E_CLASSSTRING:
+            hints.append(f"{progid} not resolved - check the app is installed (LT editions "
+                         "have no COM), or try the versioned ProgID e.g. AutoCAD.Application.23.1")
+        else:
+            hints.append(f"{progid} could not be attached (HRESULT {hr})")
+        raise RuntimeError("; ".join(hints)) from exc
+    audit("attach_running", progid=progid, elevated=is_elevated())
     return app
 
 

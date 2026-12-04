@@ -1,6 +1,11 @@
 # AutoCAD
 
-- COM exists in full AutoCAD only. AutoCAD LT has no COM: use ezdxf on a DXF copy instead.
+- COM exists in full AutoCAD only. Verified on AutoCAD 2020 (23.1, MSI, 2026-12-04):
+  attach, layer, lines, read-back all pass - when the script runs NON-elevated (see SKILL.md).
+- AutoCAD LT has no COM. Two routes instead: (1) AutoLISP - LT 2024+ runs .lsp routines;
+  write the .lsp, the user loads it with APPLOAD; (2) DXF + ezdxf on a saved copy, no
+  AutoCAD needed - best for quantity extraction and batch work.
+- If the generic ProgID fails, try the versioned one: AutoCAD 2020 = `AutoCAD.Application.23.1`.
 - Never install, update or repair Autodesk software as part of a task.
 - ProgID: `AutoCAD.Application` (attaches to the newest running version).
 
