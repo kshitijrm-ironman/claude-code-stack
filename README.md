@@ -361,6 +361,12 @@ PATH — append it to the **User** PATH with
 `graphify install --platform windows` writes the skill to
 `~\.claude\skills\graphify` and an entry in `~\.claude\CLAUDE.md`.
 
+**Re-running `graphify install` (e.g. after an upgrade) rewrites `~\.claude\CLAUDE.md`
+and can drop other entries — on the Home Desktop it removed the `@RTK.md` import.**
+After every `graphify install`, check the file still contains `@RTK.md` (and any other
+imports you rely on) and add it back if not. The RTK hook itself lives in
+`settings.json` and keeps working; `@RTK.md` is what loads RTK's rules into context.
+
 Then, in any project:
 
 ```
