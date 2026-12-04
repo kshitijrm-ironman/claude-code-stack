@@ -225,9 +225,14 @@ re-register MCP servers, or touch the symlink.
 
 ## Updating this repo
 
+Keep the clone **outside OneDrive** (e.g. `$HOME\claude-code-stack`): OneDrive
+syncs `.git` internals file by file and causes conflict copies, and it would
+also sync the gitignored `config\machine.local.ps1` to other machines.
+
 ```powershell
-cd 'D:\OneDrive\Applications by Kshitij\claude-code-stack'
+cd $HOME\claude-code-stack
 git pull
+powershell -ExecutionPolicy Bypass -File .\scripts\install-skills.ps1   # links any new repo skills
 .\install.ps1 -WhatIf     # preview what changed
 .\install.ps1
 ```
