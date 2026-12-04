@@ -216,13 +216,26 @@ directory is on the interactive profile's PATH only. Fix by putting the real
 
 ### `graphify` is not a recognised command after pip install
 
-`pip install graphifyy` without `--allow-scripts` installs the library but skips
-the post-install step that places the binary and the skill:
+`graphify.exe` landed in a `Scripts` folder that is not on PATH. pip falls back
+to a per-user install when it cannot write to the Python folder, so look in
+`%APPDATA%\Python\Python3xx\Scripts` (or `<python dir>\Scripts`):
 
 ```powershell
-pip install --force-reinstall graphifyy --allow-scripts
-graphify install --platform windows
+Get-ChildItem "$env:APPDATA\Python\*\Scripts\graphify.exe" -ErrorAction SilentlyContinue
+python -m pip show -f graphifyy | Select-String 'Location|graphify.exe'
 ```
+
+Append that folder to the **User** PATH with
+`[Environment]::SetEnvironmentVariable('Path', <old>;<folder>, 'User')` (not
+`setx`, which truncates at 1024 characters), open a new terminal, then run
+`graphify install --platform windows`. (pip has no `--allow-scripts` option; older
+notes here that used it were wrong.)
+
+### `rtk: command not found` from the PreToolUse hook
+
+The hook entry is correct but Claude Code was started from a terminal opened
+before RTK was installed, so it inherited the old PATH. Close that terminal, open
+a new one, start `claude` again.
 
 Note the package is **`graphifyy`** (two y's); the command it provides is
 `graphify`.

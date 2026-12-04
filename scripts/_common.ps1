@@ -16,7 +16,28 @@ $script:StackDefaults = @{
     OneDriveTarget = 'D:\OneDrive\Claude\projects'
 }
 
+# ---------- per-machine overrides ----------
+# config\machine.local.ps1 (gitignored via config/*.local.*) returns a hashtable
+# whose keys replace matching StackDefaults on THIS machine only, e.g.
+#     @{ OneDriveTarget = 'D:\One Drive\OneDrive\Claude\projects' }
+# See config\machine.example.ps1. Unknown keys are rejected so a typo cannot
+# silently leave the default in force.
+$script:MachineConfigPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'config\machine.local.ps1'
+if (Test-Path $script:MachineConfigPath) {
+    $overrides = & $script:MachineConfigPath
+    if ($overrides -isnot [hashtable]) {
+        throw "$($script:MachineConfigPath) must return a hashtable, e.g. @{ OneDriveTarget = '...' }"
+    }
+    foreach ($k in $overrides.Keys) {
+        if (-not $script:StackDefaults.ContainsKey($k)) {
+            throw "$($script:MachineConfigPath): unknown key '$k'. Valid keys: $($script:StackDefaults.Keys -join ', ')"
+        }
+        $script:StackDefaults[$k] = $overrides[$k]
+    }
+}
+
 function Get-StackDefaults { return $script:StackDefaults }
+function Get-MachineConfigPath { return $script:MachineConfigPath }
 
 # ---------- output ----------
 function Write-Step {

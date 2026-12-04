@@ -24,8 +24,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 | **Playwright MCP** | `npx @playwright/mcp@latest` | Browser automation as an MCP server. Drives a downloaded Chromium. |
 | **OneDrive memory sync** | directory symlink | `~/.claude/projects` lives on OneDrive so session history follows you across machines. |
 | **Ponytail** (`DietrichGebert/ponytail`) | `/plugin marketplace add` + `/plugin install` | Claude Code plugin. Always-on anti-over-engineering ruleset + `/ponytail-*` commands. |
-| **Graphify** (`graphifyy`) | `pip install graphifyy --allow-scripts` | Turns a folder of code/docs into a queryable knowledge graph. Used via the `/graphify` skill. |
-| **RTK** (`rtk.exe`, npm global) | `rtk init -g` | Hook that compresses **Bash tool output** 60-90% before it enters the context window. |
+| **Graphify** (`graphifyy`) | `pip install graphifyy` + `graphify install --platform windows` | Turns a folder of code/docs into a queryable knowledge graph. Used via the `/graphify` skill. |
+| **RTK** (`rtk.exe`, winget) | `winget install rtk-ai.rtk` + `rtk init -g` | Hook that compresses **Bash tool output** 60-90% before it enters the context window. |
 | **Caveman** (`JuliusBrussee/caveman`) | `/plugin marketplace add` + `/plugin install` | Claude Code plugin. Compresses **Claude's own reply text** ~65%. |
 | **ccusage** | `npx ccusage@latest daily` | Reads session JSONL after the fact and reports token/cost usage. Not in the request path. |
 
@@ -161,8 +161,8 @@ flowchart TD
     B1 --> C
     B -->|yes| C["npm install -g @anthropic-ai/claude-code"]
     C --> D["Run claude, then /login<br/>account must be authenticated before step 4"]
-    D --> E{"OneDrive synced, D:\OneDrive present?"}
-    E -->|no| E1["Sync OneDrive, or plan to pass -OneDrivePath<br/>or skip with -SkipSteps 5"]
+    D --> E{"OneDrive synced, at D:\OneDrive?"}
+    E -->|no| E1["Sync OneDrive; if it lives elsewhere, create<br/>config\machine.local.ps1 (OneDriveTarget)<br/>or skip with -SkipSteps 5"]
     E1 --> F
     E -->|yes| F["git clone the repo, then cd claude-code-stack"]
     F --> G["Open PowerShell as Administrator"]
@@ -212,16 +212,25 @@ Start-Sleep -Seconds 15
 Start-ScheduledTask -TaskName 'Headroom Proxy'
 
 # --- Claude Code layer (not covered by install.ps1) ---
-pip install graphifyy --allow-scripts
-graphify install --platform windows
+pip install graphifyy
+graphify install --platform windows     # if "graphify" is not found, see Graphify below
 claude                      # then: /plugin marketplace add DietrichGebert/ponytail
                             #       /plugin install ponytail@ponytail
 
 # --- token layer (also not covered by install.ps1) ---
+winget install rtk-ai.rtk   # NOT npm: the npm package named rtk is a different tool
 rtk init -g                 # hook + @RTK.md import into the global CLAUDE.md
+rtk telemetry disable
 claude plugin marketplace add JuliusBrussee/caveman
 claude plugin install caveman@caveman
 npx ccusage@latest daily    # baseline before/after
+
+# --- repo skills (normal, non-admin PowerShell) ---
+powershell -ExecutionPolicy Bypass -File .\scripts\install-skills.ps1
+
+# --- open a NEW terminal before starting claude: winget/pip PATH changes
+#     only reach processes started after them (else the RTK hook fails
+#     with "rtk: command not found") ---
 
 # --- confirm ---
 .\scripts\06-verify-stack.ps1
@@ -237,7 +246,8 @@ npx ccusage@latest daily    # baseline before/after
 - **Claude Code** (`npm install -g @anthropic-ai/claude-code`), tested against **2.1.283**
 - **Administrator** — required for `New-Item -ItemType SymbolicLink` and for
   registering scheduled tasks at `HighestAvailable`
-- **OneDrive** synced, with `D:\OneDrive` present
+- **OneDrive** synced. Default target `D:\OneDrive\Claude\projects`; if this machine's
+  OneDrive lives elsewhere, set it once in `config\machine.local.ps1` (see below)
 - An Anthropic account already authenticated in Claude Code (`claude` → `/login`)
 
 Developer Mode enabled in Windows Settings lets the symlink step work without
@@ -266,6 +276,25 @@ Every script is idempotent — re-running on a configured machine reports
 .\install.ps1 -SkipSteps 5     # skip the OneDrive symlink
 .\install.ps1 -OneDrivePath 'E:\OneDrive\Claude\projects'
 ```
+
+### Per-machine settings
+
+Paths that differ between machines go in `config\machine.local.ps1` — gitignored,
+so each machine keeps its own. Copy `config\machine.example.ps1` and edit:
+
+```powershell
+@{ OneDriveTarget = 'D:\One Drive\OneDrive\Claude\projects' }
+```
+
+Steps 1, 5 and 6 all read it, so `-OneDrivePath` is no longer needed and the
+verifier stops warning about a link that is correct for that machine. Keys must
+match `StackDefaults` in `scripts\_common.ps1`; an unknown key is an error, not a
+silent fallback. `-OneDrivePath` on the command line still wins over the file.
+
+Running a script directly (`.\install.ps1`) needs an execution policy that allows
+it. On a machine set to `Restricted`, either use the `powershell -ExecutionPolicy
+Bypass -File ...` form or run `Set-ExecutionPolicy -Scope Process Bypass -Force`
+in that window first.
 
 Individual steps are runnable on their own:
 
@@ -308,13 +337,18 @@ the session.
 From PowerShell:
 
 ```powershell
-pip install graphifyy --allow-scripts
+pip install graphifyy
 graphify install --platform windows
 ```
 
-`--allow-scripts` is required — the package's post-install step is what puts the
-`graphify` binary and the skill in place. `graphify install --platform windows`
-writes the skill to `~\.claude\skills\graphify`.
+pip has no `--allow-scripts` option (it errors on pip 25+); a plain install puts
+`graphify.exe` in that Python's `Scripts` folder. If pip fell back to a per-user
+install, that folder is `%APPDATA%\Python\Python3xx\Scripts`, which is often not on
+PATH — append it to the **User** PATH with
+`[Environment]::SetEnvironmentVariable('Path', <old>;<folder>, 'User')` (never
+`setx`, which truncates PATH at 1024 characters), then open a new terminal.
+`graphify install --platform windows` writes the skill to
+`~\.claude\skills\graphify` and an entry in `~\.claude\CLAUDE.md`.
 
 Then, in any project:
 
@@ -363,6 +397,7 @@ Expected:
 [ok] task          Headroom Proxy    Ready  (logon +15s)
 [ok] env           ANTHROPIC_BASE_URL = http://127.0.0.1:8787
 [ok] mcp           mempalace, playwright, headroom connected
+[ok] mempalace     palace  C:\Users\<you>\.config\mempalace\palace
 [ok] symlink       ~\.claude\projects -> D:\OneDrive\Claude\projects
 ```
 
@@ -384,9 +419,13 @@ full picture). Not installed by `install.ps1` — added by hand once per machine
 
 ### RTK (Rust Token Killer)
 
-v0.50.0. Compresses Bash tool output 60-90% before it reaches the model. Binary at
-`C:\Users\kshit\AppData\Roaming\npm\rtk.exe`. Wired in via `rtk init -g`, which
-installs the hook and adds `@RTK.md` to `CLAUDE.md`. Telemetry disabled.
+Compresses Bash tool output 60-90% before it reaches the model. Install with
+`winget install rtk-ai.rtk` (binary under `%LOCALAPPDATA%\Microsoft\WinGet\Packages\`,
+added to the User PATH by winget). The npm package called `rtk` is a different
+tool. The Home Desktop still runs an older npm-installed v0.50.0 at
+`%APPDATA%\npm\rtk.exe`; the MSI and HP OMEN use winget. Wired in via `rtk init -g`,
+which installs the PreToolUse hook (`rtk hook claude`) and adds `@RTK.md` to
+`CLAUDE.md`. Telemetry disabled with `rtk telemetry disable`.
 
 ### Caveman
 

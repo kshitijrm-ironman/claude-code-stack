@@ -135,7 +135,7 @@ here opens a port or spawns a daemon; it all lives inside the Claude Code proces
 | Ponytail | Plugin (hook + 6 skills) | `~\.claude\plugins\marketplaces\ponytail` |
 | Graphify | Skill + Python CLI | `~\.claude\skills\graphify`, `graphifyy` on PATH |
 | Caveman | Plugin (output compression) | `~\.claude\plugins\marketplaces\caveman` |
-| RTK | Hook + Rust binary | `%APPDATA%\npm\rtk.exe`, `@RTK.md` imported by `CLAUDE.md` |
+| RTK | Hook + Rust binary | winget package `rtk-ai.rtk` (older installs: `%APPDATA%\npm\rtk.exe`), `@RTK.md` imported by `CLAUDE.md` |
 
 **Ponytail** registers a `SessionStart` hook. The hook is a small Node script that
 prints its ruleset to stdout, and Claude Code prepends that output to the session

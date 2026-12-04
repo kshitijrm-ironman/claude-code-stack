@@ -172,7 +172,7 @@ To remove it:
 ## Graphify
 
 ```powershell
-pip install --upgrade graphifyy --allow-scripts
+pip install --upgrade graphifyy
 graphify install --platform windows
 ```
 
