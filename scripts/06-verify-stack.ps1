@@ -162,9 +162,46 @@ foreach ($spec in @(
 Write-Step 'MCP servers'
 
 $names = Get-McpServerNames
+
+# "Registered" is config only. On the MSI, mempalace was registered while its
+# server crashed on import (OpenTelemetry mismatch), and this check said ok.
+# `claude mcp list` actually starts each server and reports Connected/Failed.
+$health = @{}
+$claudeCmd = Get-Command claude -ErrorAction SilentlyContinue
+if ($claudeCmd) {
+    $listText = @(& claude mcp list 2>&1 | ForEach-Object { "$_" })
+    foreach ($line in $listText) {
+        if ($line -match '^\s*([A-Za-z0-9_.-]+):\s') {
+            $n = $Matches[1]
+            if     ($line -match 'Connected')       { $health[$n] = 'connected' }
+            elseif ($line -match '(?i)fail|error')  { $health[$n] = 'failed' }
+        }
+    }
+}
+
 foreach ($expected in 'mempalace', 'playwright', 'headroom') {
-    if ($names -contains $expected) { Add-Result 'mcp' $expected 'ok' 'registered (user scope)' }
-    else                            { Add-Result 'mcp' $expected 'fail' 'not registered' }
+    if (-not ($names -contains $expected)) {
+        Add-Result 'mcp' $expected 'fail' 'not registered'
+    } elseif ($health[$expected] -eq 'connected') {
+        Add-Result 'mcp' $expected 'ok' 'registered, connected'
+    } elseif ($health[$expected] -eq 'failed') {
+        Add-Result 'mcp' $expected 'fail' 'registered but failed to connect - run the server command by hand to see its error'
+    } else {
+        Add-Result 'mcp' $expected 'warn' 'registered; connection not confirmed (claude mcp list gave no status)'
+    }
+}
+
+# ---- Python environment -------------------------------------------------
+# Headroom and MemPalace share one Python. A half-upgraded dependency set
+# (e.g. opentelemetry-api 1.45 with -sdk 1.44) breaks servers at import time.
+Write-Step 'Python dependencies'
+
+$pipOut = @(python -m pip check 2>&1 | ForEach-Object { "$_" })
+if ($LASTEXITCODE -eq 0) {
+    Add-Result 'python' 'pip check' 'ok' 'no broken requirements'
+} else {
+    $first = ($pipOut | Where-Object { $_ } | Select-Object -First 1)
+    Add-Result 'python' 'pip check' 'warn' "$($pipOut.Count) issue(s), e.g. $first"
 }
 
 # ---- MemPalace palace ---------------------------------------------------

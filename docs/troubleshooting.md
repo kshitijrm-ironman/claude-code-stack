@@ -351,3 +351,28 @@ Remove-Item "$env:USERPROFILE\.claude\projects" -Force
 ```
 
 Then re-run `.\install.ps1`.
+
+## Claude Code keeps opening in `C:\Windows\system32` (elevated)
+
+A terminal that opens in `C:\Windows\system32` is almost always running as
+Administrator. Claude Code inherits that, and two things break:
+
+- COM attach to apps you started normally (Excel, Word, AutoCAD) fails as if the
+  app were not running - an elevated process cannot see them.
+- Sessions are filed under a `C--Windows-system32` project instead of your project.
+
+Fix the launcher, not each session: Windows Terminal -> Settings -> your
+PowerShell profile -> turn off **Run this profile as Administrator**; and on the
+shortcut you click, Properties -> Advanced -> untick **Run as administrator**.
+Check: `python -c "import ctypes; print(ctypes.windll.shell32.IsUserAnAdmin())"`
+prints `0`, and a new terminal opens in `C:\Users\<you>`. Only `install.ps1`
+steps 2, 3 and 5 need an elevated window - open one just for those.
+
+## A proxy or MCP server broke after `pip install`
+
+Headroom and MemPalace share one Python. Run `python -m pip check`; a mismatch
+such as `opentelemetry-sdk 1.44.0 requires opentelemetry-api==1.44.0, has 1.45.2`
+means a family of packages was half-upgraded. Upgrade the whole family to the
+version the newest dependent needs (dry run first: `pip install --dry-run ...`),
+save a rollback with `pip freeze > pip-before.txt`, then restart the proxy with
+`scripts\restart-proxy.ps1` - a running proxy keeps the old modules in memory.
