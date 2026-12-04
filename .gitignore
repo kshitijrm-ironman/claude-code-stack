@@ -15,3 +15,7 @@ desktop.ini
 # Local overrides
 install.local.ps1
 config/*.local.*
+
+# Python bytecode (skills/*/scripts run on each machine)
+__pycache__/
+*.pyc
