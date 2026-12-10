@@ -116,9 +116,16 @@ test('statusline: prints the session state, remembers the session, empty when un
   process.env.NO_COLOR = '1';
   const line = runStatusline({ session_id: 's1', context_window: { current_usage: usage(e1) } }, cfg);
   assert.equal(line, 'pxpipe 72 img · 4.9MB · 430k as text · /compact soon');
-  // usage no longer matches anything (e.g. a non-proxied call): falls back to the remembered session
-  assert.match(runStatusline({ session_id: 's1', context_window: { current_usage: null } }, cfg), /72 img/);
-  assert.equal(runStatusline({ session_id: 'other', context_window: { current_usage: null } }, cfg), '');
+  // usage that matches nothing (e.g. a non-proxied call): falls back to the remembered session
+  const odd = { input_tokens: 7, cache_creation_input_tokens: 7, cache_read_input_tokens: 7 };
+  assert.match(runStatusline({ session_id: 's1', context_window: { current_usage: odd } }, cfg), /72 img/);
+  assert.equal(runStatusline({ session_id: 'other', context_window: { current_usage: odd } }, cfg), '');
+  // after /compact Claude Code reports no usage: the old figures must not linger
+  const zero = { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
+  assert.equal(runStatusline({ session_id: 's1', context_window: { current_usage: zero } }, cfg), 'pxpipe: no request yet');
+  assert.equal(runStatusline({ session_id: 's1', context_window: { current_usage: null } }, cfg), 'pxpipe: no request yet');
+  assert.equal(runStatusline({ session_id: 's1', context_window: { current_usage: odd } }, cfg), '', 'old session forgotten');
+  assert.match(runStatusline({ session_id: 's1', context_window: { current_usage: usage(e2) } }, cfg), /72 img/, 'next response re-attaches');
   assert.equal(runStatusline({}, { ...cfg, log: path.join(tmp(), 'none.jsonl') }), '');
 });
 

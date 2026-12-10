@@ -196,9 +196,22 @@ function readStdin() {
   try { return JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { return {}; }
 }
 
+const usageTotal = (u) => (u ? (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0) : 0);
+
 export function runStatusline(input, cfg) {
-  const usage = (input.context_window && input.context_window.current_usage) ||
-    (input.transcript_path ? usageFromTranscript(input.transcript_path) : null);
+  let usage = input.context_window && input.context_window.current_usage;
+  if (!usageTotal(usage)) usage = input.transcript_path ? usageFromTranscript(input.transcript_path) : null;
+  // Claude Code reports no usage right after /compact or /clear (and before the
+  // first response). The numbers pxpipe logged for the old context no longer
+  // describe this session, so drop them instead of showing a stale warning.
+  if (!usageTotal(usage) && input.context_window && input.session_id) {
+    const st = loadState(cfg.state);
+    if (st.sessions && st.sessions[input.session_id] && st.sessions[input.session_id].key) {
+      st.sessions[input.session_id] = { key: null, seen: Date.now() };
+      saveState(cfg.state, st);
+    }
+    return process.env.NO_COLOR ? 'pxpipe: no request yet' : C.dim + 'pxpipe: no request yet' + C.off;
+  }
   const { assessment, state } = evaluate({ sessionId: input.session_id, usage, cfg });
   if (state) saveState(cfg.state, state);
   return assessment ? statusText(assessment, !process.env.NO_COLOR) : '';
