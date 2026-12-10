@@ -29,18 +29,19 @@ rewrite. See `docs/cache-cliff.md`.
 
 ### Install
 
+Close Claude Code first: its API path is down while pxpipe is stopped. Then, in
+a PowerShell opened as Administrator:
+
 ```powershell
 cd C:\Users\kshit\claude-code-stack
 powershell -ExecutionPolicy Bypass -File .\scripts\install-pxpipe-patched.ps1
 ```
 
-Then close Claude Code and, from an elevated PowerShell:
+The script stops pxpipe, installs the package, starts the `pxpipe-proxy` task
+again and checks the port. pxpipe must be stopped because Windows locks the
+package folder while it runs (`npm error EBUSY` otherwise).
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\restart-proxy.ps1 -Proxy pxpipe
-```
-
-Roll back with `install-pxpipe-patched.ps1 -Uninstall` and the same restart.
+Roll back with `install-pxpipe-patched.ps1 -Uninstall`.
 
 `npm install -g pxpipe-proxy` or `npm update -g` replaces the patched build with
 upstream. Re-run the install script after either.
