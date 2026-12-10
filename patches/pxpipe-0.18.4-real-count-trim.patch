@@ -1,0 +1,842 @@
+From df0a2958dfa65bb8e06fd7cb9e45b95621942e7b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 23:48:37 +0530
+Subject: [PATCH] history: trim to the real rendered count instead of
+ discarding the collapse
+
+The collapse range and freeze step are chosen from a char-based page
+estimate, but the renderer paginates by rows. On newline-heavy, wide-glyph
+or indented transcripts the render runs well past the estimate (observed in
+production: budget 80, rendered 91). When the real count then crossed the
+provider cap, the post-render admission check discarded the whole collapse
+and sent all history as text: every cached history image was replaced, the
+prefix re-keyed, and a long session paid a 600k-token cache rewrite
+(history_reason too_many_images / image_bytes) and stayed text thereafter.
+
+Chunks render independently and in order, so enforce the hard caps on the
+real count chunk by chunk:
+
+- admit chunks while the rendered images and bytes fit the hard wire caps;
+  on overflow keep what was admitted (byte-identical, cache keeps reading)
+  and leave the rest as live text, snapped to a closed prefix boundary
+- if the overflowing chunk is coarser than the base grid, retry it on the
+  base grid so a coarsened step cannot make the first chunk unfittable
+- pin the freeze step per session once a real-count trim happened, so later
+  estimate-driven coarsening does not re-cut a layout the trim already bounds;
+  the pin persists across restarts and is released by a cold repack
+- keep too_many_images / image_bytes telemetry for the case where not even
+  the minimum prefix fits; add history_hard_trimmed to the event log
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AwfshTis137LeBTiQv1oNH
+---
+ src/core/history.ts                     | 316 +++++++++++++++++-------
+ src/core/session-state.ts               |  34 ++-
+ src/core/tracker.ts                     |   2 +
+ src/core/transform.ts                   |  54 +++-
+ tests/history-real-count-trim.test.ts   | 168 +++++++++++++
+ tests/session-state-persistence.test.ts |   4 +-
+ 6 files changed, 489 insertions(+), 89 deletions(-)
+ create mode 100644 tests/history-real-count-trim.test.ts
+
+diff --git a/src/core/history.ts b/src/core/history.ts
+index 8922586..6f76863 100644
+--- a/src/core/history.ts
++++ b/src/core/history.ts
+@@ -107,6 +107,21 @@ export interface HistoryCollapseOptions {
+    *  re-render re-keys the whole history. Rounded UP to a power-of-two multiple of
+    *  `freezeChunk` so chunk boundaries stay a subset of the base grid. Default 0. */
+   minFreezeStep: number;
++  /** Exact freeze step to render at, in messages (0/undefined = choose adaptively).
++   *  Set by the caller once this session's history was trimmed by the real
++   *  rendered count: the estimate-driven coarsening below would re-cut (re-key)
++   *  every chunk for a budget the real-count trim already enforces. Ignored when
++   *  `packFill` is set (cache dead, re-cut is free). */
++  pinnedFreezeStep?: number;
++  /** Signed HARD wire headroom for image blocks (provider cap minus every image
++   *  already on the wire, no safety margin), checked against the REAL rendered
++   *  count chunk by chunk. Client images inside the collapsed range are credited
++   *  back, as with {@link wireHeadroom}. When the render overflows it, the collapse
++   *  keeps the chunks that fit and leaves the rest as live text instead of failing
++   *  whole. Default ∞ (no real-count trim). */
++  hardImageHeadroom?: number;
++  /** Signed HARD decoded-byte headroom, same contract as {@link hardImageHeadroom}. */
++  hardByteHeadroom?: number;
+ }
+ 
+ /** Images Anthropic accepts per request. Exceeding it fails the WHOLE request with
+@@ -221,6 +236,11 @@ export interface HistoryCollapseInfo {
+   /** True when the collapse range had to be shortened to stay inside the image
+    *  budget; the dropped tail stays as live text. */
+   budgetTrimmed?: boolean;
++  /** True when the REAL rendered count (not the estimate) forced the trim. */
++  hardTrimmed?: boolean;
++  /** Set with reason `over_budget` when the REAL render (not the estimate) is what
++   *  could not fit even the minimum prefix: which hard cap it hit. */
++  hardOverflow?: 'images' | 'bytes';
+   /** Client image blocks inside the collapsed range, now off the wire. */
+   collapsedNativeImages?: number;
+   /** Decoded bytes of client images inside the collapsed range, now off the wire. */
+@@ -1000,13 +1020,15 @@ export async function collapseHistory(
+     if (messageCacheControl(messages[i]!) !== undefined) markSplits++;
+   }
+   let step = baseStep;
++  const pinned = !o.packFill && (o.pinnedFreezeStep ?? 0) > 0 ? o.pinnedFreezeStep! : 0;
+   // Sticky floor first: a session already repacked coarse must STAY coarse.
+-  while (step < o.minFreezeStep && step < rangeLen) step *= 2;
++  while (!pinned && step < o.minFreezeStep && step < rangeLen) step *= 2;
+   // packFill trades the append-only freeze for ~2× fewer image tokens and is only
+   // set when the upstream cache is dead anyway (cold session / after a 500).
+   const packedPages = Math.max(1, Math.ceil(sumLen(0, rangeLen) / pageChars));
+   const goal = Math.min(budget, o.packFill ? packedPages + 1 : Infinity);
+-  while (step < rangeLen && pagesFor(step) + markSplits > goal) step *= 2;
++  while (!pinned && step < rangeLen && pagesFor(step) + markSplits > goal) step *= 2;
++  if (pinned) step = pinned;
+   info.freezeStep = step;
+   const ends = new Set<number>();
+   for (let e = protectedPrefix + step; e < collapseLen; e += step) ends.add(e);
+@@ -1021,104 +1043,232 @@ export async function collapseHistory(
+   ends.add(collapseLen);
+   const sortedEnds = [...ends].filter((e) => e > protectedPrefix && e <= collapseLen).sort((a, b) => a - b);
+ 
++  // REAL-COUNT TRIM. Everything above prices the range from an ESTIMATE
++  // (chars / pageChars), but the renderer paginates by rows, so a newline-heavy
++  // transcript comes out heavier than predicted (observed: budget 80, rendered 91).
++  // The caller used to answer a real-count overflow by discarding the whole
++  // collapse, which swapped every cached history image for text and re-keyed the
++  // entire prefix (a 600k-token cache rewrite on a long session). Chunks render
++  // independently and in order, so instead stop at the last chunk that still fits
++  // the hard caps: the admitted chunks stay byte-identical (cache_read keeps
++  // hitting) and only the overflow tail stays live text.
++  const hardImages = o.hardImageHeadroom ?? Infinity;
++  const hardBytes = o.hardByteHeadroom ?? Infinity;
++  let hardOverflow: 'images' | 'bytes' | undefined;
++  const overHard = (images: number, bytes: number, end: number): boolean => {
++    const n = end - protectedPrefix;
++    if (images > hardImages + nativeImgPrefix[n]!) {
++      hardOverflow = 'images';
++      return true;
++    }
++    if (bytes > hardBytes + nativeImgBytesPrefix[n]!) {
++      hardOverflow = 'bytes';
++      return true;
++    }
++    return false;
++  };
++  interface RenderedChunk {
++    end: number;
++    blocks: ContentBlock[];
++    imgs: RenderedImage[];
++    bytes: number;
++    /** Transcript images in this chunk (user-prompt images come after them). */
++    transcriptImages: number;
++  }
++  const renderChunk = async (from: number, end: number): Promise<RenderedChunk> => {
++    const chunkBlocks: ContentBlock[] = [];
++    const imgs: RenderedImage[] = [];
++    let bytes = 0;
++    const onImage = (img: RenderedImage) => {
++      imgs.push(img);
++      bytes += img.png.length;
++    };
++    let transcriptImages = 0;
++    // messagesToHistorySegments already omits the user's typed words; userTurnBlocks
++    // below carries them as text so a prompt is never read back out of pixels.
++    const seg = messagesToHistorySegments(messages, end, from);
++    if (seg.text && seg.text.length > 0) {
++      // Reflow the text and its parallel slot string in lockstep so role attribution
++      // stays codepoint-aligned with the rendered text. The two have identical newline
++      // structure (slot bodies are verbatim copies), so minify/reflow mutate them the
++      // same way; reflow() only bails on a ↵ collision, which hits both identically.
++      let chunkRender = seg.text;
++      let chunkSlot = seg.slotText;
++      if (o.reflow) {
++        // Neutralize pre-existing ↵ first (1:1 swap at identical positions in text+slot, so
++        // they stay codepoint-aligned) — otherwise reflow bails and the chunk renders raw,
++        // unpacked. This conversation's transcript literally contains ↵, which would defeat
++        // packing on exactly the long sessions where collapse matters most.
++        const safeText = neutralizeSentinel(seg.text);
++        const safeSlot = neutralizeSentinel(seg.slotText);
++        const rt = reflow(safeText);
++        const rs = reflow(safeSlot);
++        if (rt !== null && rs !== null) {
++          chunkRender = rt;
++          chunkSlot = rs;
++        } else {
++          chunkRender = safeText;
++          chunkSlot = safeSlot;
++        }
++      }
++      // Use the dense readable profile (not full-canvas) to keep code/config legible.
++      // colorByRole tints the structural <role> tags so turn boundaries are scannable
++      // in the history image; it's token-free (vision cost is by pixel dims, not PNG
++      // byte depth) and carries the serialize-time slot string instead of re-parsing.
++      const rendered = await renderTextToPngsWithCharLimit(
++        chunkRender,
++        o.cols,
++        DENSE_CONTENT_CHARS_PER_IMAGE,
++        { ...o.style, colorByRole: true },
++        o.maxHeightPx,
++        chunkSlot,
++      );
++      const markerCC = markerByEnd.get(end);
++      for (let k = 0; k < rendered.length; k++) {
++        const img = rendered[k]!;
++        const block: ImageBlock & { cache_control?: CacheControl } = {
++          type: 'image',
++          source: {
++            type: 'base64',
++            media_type: 'image/png',
++            data: bytesToBase64(img.png),
++          },
++        };
++        // Mark the LAST image of a marked segment — the caller's breakpoint anchor.
++        if (markerCC !== undefined && k === rendered.length - 1) block.cache_control = markerCC;
++        chunkBlocks.push(block);
++        onImage(img);
++      }
++      transcriptImages = rendered.length;
++    }
++    // This chunk's user prompts, as text, immediately after the image they were
++    // pulled out of — attribution stays local and the ordering matches the render.
++    // (Also the whole output when the chunk was nothing but user prompts.)
++    chunkBlocks.push(...(await userTurnBlocks(messages, from, end, onImage)));
++    return { end, blocks: chunkBlocks, imgs, bytes, transcriptImages };
++  };
++
++  const chunks: RenderedChunk[] = [];
++  let admittedImages = 0;
++  let admittedBytes = 0;
++  const admit = (c: RenderedChunk): void => {
++    chunks.push(c);
++    admittedImages += c.imgs.length;
++    admittedBytes += c.bytes;
++  };
++  let chunkStart = protectedPrefix;
++  let overflowed = false;
++  for (const chunkEnd of sortedEnds) {
++    const c = await renderChunk(chunkStart, chunkEnd);
++    if (overHard(admittedImages + c.imgs.length, admittedBytes + c.bytes, chunkEnd)) {
++      overflowed = true;
++      break;
++    }
++    admit(c);
++    chunkStart = chunkEnd;
++  }
++  if (overflowed) {
++    // Cut at the largest CLOSED prefix that the admitted chunks cover. A grid
++    // boundary is not necessarily closed (a tool_use may sit on one side and its
++    // tool_result on the other), so snap back and re-render only the final,
++    // shortened chunk. Earlier chunks are untouched — same bytes, same cache key.
++    const minLen = Math.max(protectedPrefix + 1, protectedPrefix + o.minCollapsePrefix);
++    // The grid step may itself have been coarsened on the strength of the same
++    // under-estimate, so the chunk that overflowed can be far larger than what is
++    // left of the cap (observed: step 80, one chunk rendering 181 images). Retry
++    // that chunk on the BASE grid and admit as many base chunks as fit. `chunkStart`
++    // sits on the coarse grid, which is a subset of the base grid, so these cuts
++    // are a pure function of the messages and repeat identically next turn.
++    const overflowEnd = sortedEnds.find((e) => e > chunkStart) ?? collapseLen;
++    const fine = o.freezeChunk > 0 ? o.freezeChunk : 1;
++    if (overflowEnd - chunkStart > fine) {
++      // Nothing was admitted at the coarse step: the layout is purely base-grid,
++      // so report (and let the caller pin) the base step — next turn renders it
++      // directly instead of re-rendering the oversized coarse chunk first.
++      if (chunks.length === 0) info.freezeStep = fine;
++      for (let e = chunkStart + fine; e < overflowEnd; e += fine) {
++        const c = await renderChunk(chunkStart, e);
++        if (overHard(admittedImages + c.imgs.length, admittedBytes + c.bytes, e)) break;
++        admit(c);
++        chunkStart = e;
++      }
++    }
++    let target = chunkStart;
++    for (;;) {
++      const snapped = findClosedPrefixBoundary(messages, target) + 1;
++      if (snapped < minLen) {
++        info.reason = 'over_budget';
++        info.hardOverflow = hardOverflow;
++        return { messages, info };
++      }
++      while (chunks.length > 0 && chunks[chunks.length - 1]!.end > snapped) {
++        const dropped = chunks.pop()!;
++        admittedImages -= dropped.imgs.length;
++        admittedBytes -= dropped.bytes;
++      }
++      const lastEnd = chunks.length > 0 ? chunks[chunks.length - 1]!.end : protectedPrefix;
++      if (lastEnd === snapped) {
++        collapseLen = snapped;
++        break;
++      }
++      const c = await renderChunk(lastEnd, snapped);
++      if (!overHard(admittedImages + c.imgs.length, admittedBytes + c.bytes, snapped)) {
++        admit(c);
++        collapseLen = snapped;
++        break;
++      }
++      target = snapped - 1;
++    }
++    info.budgetTrimmed = true;
++    info.hardTrimmed = true;
++  }
++
+   // Carry-over anchor end: the largest FULLY grid-aligned chunk boundary strictly
+   // before collapseLen. That chunk's bytes are frozen across window advances, unlike
+   // the newest partial chunk — so it's the stable place to pin the cache breakpoint (#11).
+   let carryOverEnd = -1;
+   for (let e = protectedPrefix + step; e < collapseLen; e += step) carryOverEnd = e;
++  // After a hard trim the cut no longer advances, so every admitted chunk is
++  // frozen — including the last one. Pin the anchor there: it covers the whole
++  // collapsed history, and a coarse `step` may have no boundary inside the range.
++  if (overflowed) {
++    for (const c of chunks) if (c.transcriptImages > 0) carryOverEnd = c.end;
++  }
+   let carryOverOrdinal = -1;
+ 
+   const blocks: ContentBlock[] = [];
+   let imageCount = 0;
+-  const countImage = (img: RenderedImage) => {
+-    imageCount++;
+-    info.collapsedImageBytes += img.png.length;
+-    info.collapsedImagePixels += img.width * img.height;
+-    info.collapsedPngs.push(img.png);
+-    info.collapsedImageDims.push({ width: img.width, height: img.height });
+-    info.droppedChars += img.droppedChars;
+-    for (const [cp, n] of img.droppedCodepoints) {
+-      info.droppedCodepoints.set(cp, (info.droppedCodepoints.get(cp) ?? 0) + n);
++  for (const c of chunks) {
++    // The carry-over chunk's LAST transcript image is the newest byte-stable history
++    // image. Record its ordinal so the relocator pins the cache breakpoint here instead
++    // of on the still-growing newest chunk, which busts every window advance (#11).
++    if (c.end === carryOverEnd && c.transcriptImages > 0) {
++      carryOverOrdinal = imageCount + c.transcriptImages - 1;
+     }
+-  };
+-  let chunkStart = protectedPrefix;
+-  for (const chunkEnd of sortedEnds) {
+-    // messagesToHistorySegments already omits the user's typed words; userTurnBlocks
+-    // below carries them as text so a prompt is never read back out of pixels.
+-    const seg = messagesToHistorySegments(messages, chunkEnd, chunkStart);
+-    const userFrom = chunkStart;
+-    chunkStart = chunkEnd;
+-    if (!seg.text || seg.text.length === 0) {
+-      // Transcript empty (e.g. the chunk was nothing but user prompts) — the
+-      // prompts themselves still belong in the output.
+-      blocks.push(...(await userTurnBlocks(messages, userFrom, chunkEnd, countImage)));
+-      continue;
+-    }
+-    // Reflow the text and its parallel slot string in lockstep so role attribution
+-    // stays codepoint-aligned with the rendered text. The two have identical newline
+-    // structure (slot bodies are verbatim copies), so minify/reflow mutate them the
+-    // same way; reflow() only bails on a ↵ collision, which hits both identically.
+-    let chunkRender = seg.text;
+-    let chunkSlot = seg.slotText;
+-    if (o.reflow) {
+-      // Neutralize pre-existing ↵ first (1:1 swap at identical positions in text+slot, so
+-      // they stay codepoint-aligned) — otherwise reflow bails and the chunk renders raw,
+-      // unpacked. This conversation's transcript literally contains ↵, which would defeat
+-      // packing on exactly the long sessions where collapse matters most.
+-      const safeText = neutralizeSentinel(seg.text);
+-      const safeSlot = neutralizeSentinel(seg.slotText);
+-      const rt = reflow(safeText);
+-      const rs = reflow(safeSlot);
+-      if (rt !== null && rs !== null) {
+-        chunkRender = rt;
+-        chunkSlot = rs;
+-      } else {
+-        chunkRender = safeText;
+-        chunkSlot = safeSlot;
++    for (const img of c.imgs) {
++      imageCount++;
++      info.collapsedImageBytes += img.png.length;
++      info.collapsedImagePixels += img.width * img.height;
++      info.collapsedPngs.push(img.png);
++      info.collapsedImageDims.push({ width: img.width, height: img.height });
++      info.droppedChars += img.droppedChars;
++      for (const [cp, n] of img.droppedCodepoints) {
++        info.droppedCodepoints.set(cp, (info.droppedCodepoints.get(cp) ?? 0) + n);
+       }
+     }
+-    // Use the dense readable profile (not full-canvas) to keep code/config legible.
+-    // colorByRole tints the structural <role> tags so turn boundaries are scannable
+-    // in the history image; it's token-free (vision cost is by pixel dims, not PNG
+-    // byte depth) and carries the serialize-time slot string instead of re-parsing.
+-    const imgs = await renderTextToPngsWithCharLimit(
+-      chunkRender,
+-      o.cols,
+-      DENSE_CONTENT_CHARS_PER_IMAGE,
+-      { ...o.style, colorByRole: true },
+-      o.maxHeightPx,
+-      chunkSlot,
+-    );
+-    const markerCC = markerByEnd.get(chunkEnd);
+-    for (let k = 0; k < imgs.length; k++) {
+-      const img = imgs[k]!;
+-      const block: ImageBlock & { cache_control?: CacheControl } = {
+-        type: 'image',
+-        source: {
+-          type: 'base64',
+-          media_type: 'image/png',
+-          data: bytesToBase64(img.png),
+-        },
+-      };
+-      // Mark the LAST image of a marked segment — the caller's breakpoint anchor.
+-      if (markerCC !== undefined && k === imgs.length - 1) block.cache_control = markerCC;
+-      blocks.push(block);
+-      countImage(img);
+-    }
+-    // The carry-over chunk's LAST image is the newest byte-stable history image.
+-    // Record its ordinal so the relocator pins the cache breakpoint here instead of
+-    // on the still-growing newest chunk, which busts every window advance (#11).
+-    if (chunkEnd === carryOverEnd) carryOverOrdinal = imageCount - 1;
+-    // This chunk's user prompts, as text, immediately after the image they were
+-    // pulled out of — attribution stays local and the ordering matches the render.
+-    blocks.push(...(await userTurnBlocks(messages, userFrom, chunkEnd, countImage)));
++    blocks.push(...c.blocks);
+   }
+   if (imageCount === 0) {
+     info.reason = 'render_empty';
+     return { messages, info };
+   }
++  // A hard trim shortened the range after `text` was serialized; the fact sheet and
++  // collapsedChars must describe what was actually collapsed.
++  const finalText = overflowed
++    ? messagesToHistoryText(messages, collapseLen, protectedPrefix) ?? ''
++    : text;
+   const latestUserPointer = latestCollapsedUserPointer(messages, collapseLen, protectedPrefix);
+-  const historyFactSheet = await factSheetTextCached(text);
++  const historyFactSheet = await factSheetTextCached(finalText);
+   const syntheticContent: ContentBlock[] = [
+     { type: 'text', text: HISTORY_SYNTHETIC_INTRO },
+     ...blocks,
+@@ -1135,7 +1285,7 @@ export async function collapseHistory(
+   const head = demoteProtectedHeadText(messages.slice(0, protectedPrefix));
+   const tail = messages.slice(collapseLen);
+   info.collapsedTurns = collapseLen - protectedPrefix;
+-  info.collapsedChars = text.length;
++  info.collapsedChars = finalText.length;
+   info.collapsedImages = imageCount;
+   info.collapsedNativeImages = nativeImgPrefix[collapseLen - protectedPrefix]!;
+   info.collapsedNativeImageBytes = nativeImgBytesPrefix[collapseLen - protectedPrefix]!;
+diff --git a/src/core/session-state.ts b/src/core/session-state.ts
+index 5602709..302cd9c 100644
+--- a/src/core/session-state.ts
++++ b/src/core/session-state.ts
+@@ -127,6 +127,14 @@ interface SessionRecord {
+    * that once had one, and then lost it, has provably free room to re-cut.
+    */
+   everCacheAlive?: boolean;
++  /**
++   * Freeze step in force when the REAL rendered history first overflowed the hard
++   * wire caps and the collapse was trimmed to what fits. From then on the layout
++   * is bounded by the real count, not the estimate, so coarsening the grid again
++   * buys nothing and re-keys every chunk. While set (and the cache is alive) the
++   * collapse renders at exactly this step.
++   */
++  hardTrimStep?: number;
+ }
+ 
+ const sessions = new Map<string, SessionRecord>();
+@@ -247,6 +255,9 @@ function validRecord(entry: unknown, nowMs: number): SessionRecord | undefined {
+   const rec: SessionRecord = { lastSeenMs: e.lastSeenMs, freezeStep: e.freezeStep, cacheDead: e.cacheDead };
+   if (isBool(e.lastCacheAlive)) rec.lastCacheAlive = e.lastCacheAlive;
+   if (isBool(e.everCacheAlive)) rec.everCacheAlive = e.everCacheAlive;
++  if (typeof e.hardTrimStep === 'number' && Number.isFinite(e.hardTrimStep) && e.hardTrimStep > 0) {
++    rec.hardTrimStep = e.hardTrimStep;
++  }
+   return rec;
+ }
+ 
+@@ -300,10 +311,12 @@ export interface HistorySessionState {
+   cold: boolean;
+   /** Floor for the freeze step, in messages. 0 = no constraint. */
+   minFreezeStep: number;
++  /** Exact freeze step to render at (0 = none): set once a hard trim happened. */
++  pinnedFreezeStep: number;
+ }
+ 
+ /** Neutral answer for callers without a session identity (no fingerprint yet). */
+-const UNKNOWN_STATE: HistorySessionState = { cold: false, minFreezeStep: 0 };
++const UNKNOWN_STATE: HistorySessionState = { cold: false, minFreezeStep: 0, pinnedFreezeStep: 0 };
+ 
+ /**
+  * Record a request for `sessionKey` and report what the history collapse may
+@@ -346,7 +359,7 @@ export function noteHistoryRequest(
+   rec.lastSeenMs = nowMs;
+   rec.cacheDead = false; // consumed: this request gets the repack
+   scheduleSave();
+-  return { cold, minFreezeStep: rec.freezeStep };
++  return { cold, minFreezeStep: rec.freezeStep, pinnedFreezeStep: rec.hardTrimStep ?? 0 };
+ }
+ 
+ /**
+@@ -400,6 +413,23 @@ export function recordFreezeStep(
+  * nothing was cached and the next one may re-cut the grid for density. Call on
+  * the failure paths that leave no cache entry (oversized request → opaque 500).
+  */
++/**
++ * Pin (or with `undefined`, release) the exact freeze step for a session whose
++ * history was trimmed by the real rendered count. See `SessionRecord.hardTrimStep`.
++ */
++export function recordHardTrimStep(
++  sessionKey: string | undefined,
++  step: number | undefined,
++): void {
++  if (!sessionKey) return;
++  const rec = touch(sessionKey);
++  const next = step && Number.isFinite(step) && step > 0 ? step : undefined;
++  if (rec.hardTrimStep === next) return;
++  if (next === undefined) delete rec.hardTrimStep;
++  else rec.hardTrimStep = next;
++  scheduleSave();
++}
++
+ export function markCacheDead(sessionKey: string | undefined): void {
+   if (!sessionKey) return;
+   touch(sessionKey).cacheDead = true;
+diff --git a/src/core/tracker.ts b/src/core/tracker.ts
+index a560b93..cafd9b9 100644
+--- a/src/core/tracker.ts
++++ b/src/core/tracker.ts
+@@ -89,6 +89,7 @@ export interface TrackEvent {
+   /** Set when the grid was coarsened purely to fit the image budget — the turn
+    *  paid legibility for a request that would otherwise have been rejected. */
+   history_budget_trimmed?: boolean;
++  history_hard_trimmed?: boolean;
+   /** Set when the session's upstream cache was provably dead and the collapse
+    *  was therefore allowed to repack for density. Pair with cache_read_tokens:
+    *  a repack that lands on a live cache would show as a cache_create spike. */
+@@ -320,6 +321,7 @@ export function toTrackEvent(ev: ProxyEvent): TrackEvent {
+     }
+     if (info.historyFreezeStep !== undefined) out.history_freeze_step = info.historyFreezeStep;
+     if (info.historyBudgetTrimmed) out.history_budget_trimmed = true;
++    if (info.historyHardTrimmed) out.history_hard_trimmed = true;
+     if (info.historyPackFill) out.history_pack_fill = true;
+     if (info.droppedChars !== undefined && info.droppedChars > 0) {
+       out.dropped_chars = info.droppedChars;
+diff --git a/src/core/transform.ts b/src/core/transform.ts
+index 10f3f9d..1fdf72d 100644
+--- a/src/core/transform.ts
++++ b/src/core/transform.ts
+@@ -55,7 +55,7 @@ import {
+   messageImageBytes,
+   messageImageCount,
+ } from './history.js';
+-import { noteHistoryRequest, recordFreezeStep, sessionAnchorText } from './session-state.js';
++import { noteHistoryRequest, recordFreezeStep, recordHardTrimStep, sessionAnchorText } from './session-state.js';
+ import type { GptHistoryOptions } from './openai-history.js';
+ import { CACHE_CREATE_RATE, CACHE_READ_RATE } from './baseline.js';
+ import { visionTokens, type VisionPricing } from './vision-cost.js';
+@@ -774,6 +774,9 @@ export interface TransformInfo {
+   historyPackFill?: boolean;
+   /** The image budget could not hold the whole closed prefix; the tail stayed live text. */
+   historyBudgetTrimmed?: boolean;
++  /** The REAL rendered image count or byte weight (not the estimate) forced the
++   *  collapse range to be shortened; the overflow stays live text. */
++  historyHardTrimmed?: boolean;
+   /** sha8 of the ACTUAL cacheable prefix sent this turn (tools + system +
+    *  message blocks through the imaged history/slab boundary; the live tail is
+    *  excluded). Read-only measurement. A change turn-over-turn within a session
+@@ -2059,7 +2062,7 @@ export function countNativeImages(messages: readonly Message[] | undefined): num
+  */
+ function historyGridTuning(
+   info: TransformInfo,
+-): { imageBudget: number; wireHeadroom: number; packFill: boolean; minFreezeStep: number } {
++): { imageBudget: number; wireHeadroom: number; packFill: boolean; minFreezeStep: number; pinnedFreezeStep: number } {
+   // The cost guard and the signed wire headroom are passed separately: the
+   // collapse credits the wire cap with the client images it removes, which it
+   // alone can count. Keep wireHeadroom signed (unclamped) so a request already
+@@ -2071,6 +2074,7 @@ function historyGridTuning(
+     wireHeadroom,
+     packFill: session.cold,
+     minFreezeStep: session.minFreezeStep,
++    pinnedFreezeStep: session.pinnedFreezeStep,
+   };
+ }
+ 
+@@ -2406,6 +2410,15 @@ async function runHistoryCollapseAndFinalize(
+         wireHeadroom: tuning.wireHeadroom,
+         packFill: tuning.packFill,
+         minFreezeStep: tuning.minFreezeStep,
++        pinnedFreezeStep: tuning.pinnedFreezeStep,
++        // Real-count caps: same values the admission check below uses, so the
++        // collapse trims to what fits instead of being discarded whole.
++        hardImageHeadroom:
++          ANTHROPIC_MAX_IMAGES -
++          info.imageCount -
++          (info.nativeImages ?? 0) +
++          (info.collapsedNativeImages ?? 0),
++        hardByteHeadroom: rawImageByteHeadroom(info, o.maxImageBytes),
+       },
+     );
+     if (tuning.packFill) info.historyPackFill = true;
+@@ -2439,6 +2452,11 @@ async function runHistoryCollapseAndFinalize(
+       recordFreezeStep(info.firstUserSha8, histInfo.freezeStep);
+       if (histInfo.freezeStep !== undefined) info.historyFreezeStep = histInfo.freezeStep;
+       if (histInfo.budgetTrimmed) info.historyBudgetTrimmed = true;
++      if (histInfo.hardTrimmed) info.historyHardTrimmed = true;
++      // A real-count trim fixes the layout: pin its step so later turns never
++      // re-cut it. A cold repack that no longer needs the trim releases the pin.
++      if (histInfo.hardTrimmed) recordHardTrimStep(info.firstUserSha8, histInfo.freezeStep);
++      else if (tuning.packFill) recordHardTrimStep(info.firstUserSha8, undefined);
+       req.messages = newMessages;
+       info.collapsedTurns = histInfo.collapsedTurns;
+       info.collapsedChars = histInfo.collapsedChars;
+@@ -2462,6 +2480,15 @@ async function runHistoryCollapseAndFinalize(
+       info.historyImageSha = await historyImageSha8(newMessages);
+       bumpBucket(info, 'history', histInfo.collapsedChars);
+       collapsedFlag = true;
++    } else if (histInfo.reason === 'over_budget' && histInfo.hardOverflow === 'bytes') {
++      // Not even the minimum prefix fits the decoded-byte cap once rendered.
++      bumpPassthrough(info, 'image_budget');
++      info.imageByteSkips = (info.imageByteSkips ?? 0) + 1;
++      info.historyReason = 'image_bytes';
++    } else if (histInfo.reason === 'over_budget' && histInfo.hardOverflow === 'images') {
++      bumpPassthrough(info, 'image_budget');
++      info.imageBudgetSkips = (info.imageBudgetSkips ?? 0) + 1;
++      info.historyReason = 'too_many_images';
+     } else if (histInfo.reason) {
+       info.historyReason = histInfo.reason;
+       if (histInfo.reason === 'over_budget') {
+@@ -3056,6 +3083,15 @@ export async function transformRequest(
+         wireHeadroom: tuning.wireHeadroom,
+         packFill: tuning.packFill,
+         minFreezeStep: tuning.minFreezeStep,
++        pinnedFreezeStep: tuning.pinnedFreezeStep,
++        // Real-count caps: same values the admission check below uses, so the
++        // collapse trims to what fits instead of being discarded whole.
++        hardImageHeadroom:
++          ANTHROPIC_MAX_IMAGES -
++          info.imageCount -
++          (info.nativeImages ?? 0) +
++          (info.collapsedNativeImages ?? 0),
++        hardByteHeadroom: rawImageByteHeadroom(info, o.maxImageBytes),
+       },
+     );
+     if (tuning.packFill) info.historyPackFill = true;
+@@ -3089,6 +3125,11 @@ export async function transformRequest(
+       recordFreezeStep(info.firstUserSha8, histInfo.freezeStep);
+       if (histInfo.freezeStep !== undefined) info.historyFreezeStep = histInfo.freezeStep;
+       if (histInfo.budgetTrimmed) info.historyBudgetTrimmed = true;
++      if (histInfo.hardTrimmed) info.historyHardTrimmed = true;
++      // A real-count trim fixes the layout: pin its step so later turns never
++      // re-cut it. A cold repack that no longer needs the trim releases the pin.
++      if (histInfo.hardTrimmed) recordHardTrimStep(info.firstUserSha8, histInfo.freezeStep);
++      else if (tuning.packFill) recordHardTrimStep(info.firstUserSha8, undefined);
+       req.messages = newMessages;
+       info.collapsedTurns = histInfo.collapsedTurns;
+       info.collapsedChars = histInfo.collapsedChars;
+@@ -3124,6 +3165,15 @@ export async function transformRequest(
+       if (histInfo.carryOverImageOrdinal !== undefined) {
+         relocateAnchorToHistoryImage(req.messages, histInfo.carryOverImageOrdinal);
+       }
++    } else if (histInfo.reason === 'over_budget' && histInfo.hardOverflow === 'bytes') {
++      // Not even the minimum prefix fits the decoded-byte cap once rendered.
++      bumpPassthrough(info, 'image_budget');
++      info.imageByteSkips = (info.imageByteSkips ?? 0) + 1;
++      info.historyReason = 'image_bytes';
++    } else if (histInfo.reason === 'over_budget' && histInfo.hardOverflow === 'images') {
++      bumpPassthrough(info, 'image_budget');
++      info.imageBudgetSkips = (info.imageBudgetSkips ?? 0) + 1;
++      info.historyReason = 'too_many_images';
+     } else if (histInfo.reason) {
+       info.historyReason = histInfo.reason;
+       if (histInfo.reason === 'over_budget') {
+diff --git a/tests/history-real-count-trim.test.ts b/tests/history-real-count-trim.test.ts
+new file mode 100644
+index 0000000..34228da
+--- /dev/null
++++ b/tests/history-real-count-trim.test.ts
+@@ -0,0 +1,168 @@
++/**
++ * Real-count trim: when the RENDERED history overflows the hard wire caps (the
++ * estimate said it would fit), the collapse must keep the chunks that fit and
++ * leave the rest as live text — not fail whole. Failing whole swaps every cached
++ * history image for text and re-keys the entire prefix.
++ *
++ * Run just this file:  pnpm vitest run tests/history-real-count-trim.test.ts
++ */
++import { beforeEach, describe, expect, it } from 'vitest';
++import { ANTHROPIC_MAX_IMAGES, collapseHistory } from '../src/core/history.js';
++import {
++  noteHistoryRequest,
++  recordHardTrimStep,
++  resetSessionState,
++  restoreSessionState,
++  serializeSessionState,
++} from '../src/core/session-state.js';
++import { transformRequest } from '../src/core/transform.js';
++import type { Message } from '../src/core/types.js';
++
++/** Newline-heavy turns: few chars, many rows — the shape the char-based page
++ *  estimate under-counts. */
++function convo(n: number): Message[] {
++  const out: Message[] = [];
++  for (let i = 0; i < n; i++) {
++    const lines: string[] = [];
++    for (let k = 0; k < 120; k++) lines.push(`t${i} line ${k}: ${'ab '.repeat(12)}`);
++    out.push({ role: i % 2 === 0 ? 'user' : 'assistant', content: lines.join('\n') });
++  }
++  return out;
++}
++function imagesOf(msgs: Message[]): string[] {
++  const out: string[] = [];
++  for (const m of msgs) {
++    if (!Array.isArray(m.content)) continue;
++    for (const b of m.content as any[]) if (b?.type === 'image') out.push(b.source.data);
++  }
++  return out;
++}
++const always = () => true;
++const base = { imageBudget: 0, reflow: false } as const;
++
++describe('history collapse — real-count trim', () => {
++  it('keeps the chunks that fit instead of failing whole', async () => {
++    const msgs = convo(124);
++    const full = await collapseHistory(msgs, always, base);
++    expect(full.info.collapsedTurns).toBeGreaterThan(0);
++    const fullImages = imagesOf(full.messages);
++    expect(fullImages.length).toBeGreaterThan(12);
++
++    const cap = Math.floor(fullImages.length / 2);
++    const trimmed = await collapseHistory(msgs, always, { ...base, hardImageHeadroom: cap });
++    expect(trimmed.info.reason).toBeUndefined();
++    expect(trimmed.info.hardTrimmed).toBe(true);
++    expect(trimmed.info.collapsedImages).toBeGreaterThan(0);
++    expect(trimmed.info.collapsedImages).toBeLessThanOrEqual(cap);
++    expect(trimmed.info.collapsedTurns).toBeLessThan(full.info.collapsedTurns);
++    // Admitted chunks are byte-identical to the untrimmed render: cache keeps hitting.
++    const kept = imagesOf(trimmed.messages);
++    const stable = kept.slice(0, kept.length - 1);
++    expect(stable.length).toBeGreaterThan(0);
++    expect(fullImages.slice(0, stable.length)).toEqual(stable);
++    // Nothing is lost: collapsed turns + live tail = the original conversation.
++    expect(trimmed.messages.length).toBe(1 + (msgs.length - trimmed.info.collapsedTurns));
++  });
++
++  it('holds the same cut and the same bytes as the conversation grows', async () => {
++    const cap = 40; // > one chunk of this fixture (14 images), so at least two chunks fit
++    const a = await collapseHistory(convo(124), always, { ...base, hardImageHeadroom: cap });
++    const b = await collapseHistory(convo(180), always, { ...base, hardImageHeadroom: cap });
++    const c = await collapseHistory(convo(260), always, { ...base, hardImageHeadroom: cap });
++    expect(a.info.hardTrimmed).toBe(true);
++    expect(b.info.collapsedTurns).toBe(a.info.collapsedTurns);
++    expect(c.info.collapsedTurns).toBe(a.info.collapsedTurns);
++    expect(imagesOf(b.messages)).toEqual(imagesOf(a.messages));
++    expect(imagesOf(c.messages)).toEqual(imagesOf(a.messages));
++  });
++
++  it('applies the same trim to the byte cap', async () => {
++    const msgs = convo(124);
++    const full = await collapseHistory(msgs, always, base);
++    const cap = Math.floor(full.info.collapsedImageBytes / 2);
++    const trimmed = await collapseHistory(msgs, always, { ...base, hardByteHeadroom: cap });
++    expect(trimmed.info.hardTrimmed).toBe(true);
++    expect(trimmed.info.collapsedImageBytes).toBeGreaterThan(0);
++    expect(trimmed.info.collapsedImageBytes).toBeLessThanOrEqual(cap);
++  });
++
++  it('is inert when the render fits', async () => {
++    const msgs = convo(124);
++    const full = await collapseHistory(msgs, always, base);
++    const same = await collapseHistory(msgs, always, { ...base, hardImageHeadroom: 1000 });
++    expect(same.info.hardTrimmed).toBeUndefined();
++    expect(imagesOf(same.messages)).toEqual(imagesOf(full.messages));
++    expect(same.info.collapsedTurns).toBe(full.info.collapsedTurns);
++  });
++
++  it('reports over_budget when not even the minimum prefix fits', async () => {
++    const r = await collapseHistory(convo(124), always, { ...base, hardImageHeadroom: 0 });
++    expect(r.info.reason).toBe('over_budget');
++    expect(r.info.collapsedTurns).toBe(0);
++  });
++});
++
++// ---------------------------------------------------------------------------
++// End to end, as wired into transformRequest. Each fixture is a shape whose
++// rendered page count runs well past the char-based estimate.
++// ---------------------------------------------------------------------------
++const enc = (o: unknown) => new TextEncoder().encode(JSON.stringify(o));
++const dec = (b: Uint8Array): any => JSON.parse(new TextDecoder().decode(b));
++
++function session(n: number, mk: (i: number) => string): Message[] {
++  const out: Message[] = [{ role: 'user', content: 'SESSION ANCHOR: ' + 'x'.repeat(200) }];
++  for (let i = 0; i < n; i++) out.push({ role: i % 2 === 0 ? 'assistant' : 'user', content: mk(i) });
++  return out;
++}
++const FIXTURES: [string, (i: number) => string][] = [
++  ['wide glyphs', (i) => `turn ${i}: ` + '漢字仮名交じり文'.repeat(300)],
++  ['short lines', (i) => Array.from({ length: 400 }, (_, k) => `t${i} ${k}`).join('\n')],
++  ['indented code', (i) => Array.from({ length: 150 }, (_, k) => `\t\t\t\tif (x${k}) { return ${i}; }`).join('\n')],
++];
++
++describe('history collapse — real-count trim, end to end', () => {
++  beforeEach(() => resetSessionState());
++
++  it.each(FIXTURES)(
++    '%s: never falls back to all-text, and the cut is frozen once made',
++    async (_name, mk) => {
++      let frozen: string[] | undefined;
++      let frozenTurns: number | undefined;
++      let sawTrim = false;
++      for (const n of [300, 600, 800, 1000]) {
++        const { body, info } = await transformRequest(
++          enc({ model: 'claude-3-5-sonnet', messages: session(n, mk) }),
++        );
++        const msgs: Message[] = dec(body).messages;
++        const images = imagesOf(msgs);
++        // The old behaviour: discard the whole collapse and send history as text.
++        expect(info.historyReason).toBe('collapsed');
++        expect(images.length).toBeLessThanOrEqual(ANTHROPIC_MAX_IMAGES);
++        expect(info.collapsedTurns ?? 0).toBeGreaterThan(0);
++        if (frozen) {
++          // Same bytes, same range: the cached prefix keeps reading.
++          expect(images).toEqual(frozen);
++          expect(info.collapsedTurns).toBe(frozenTurns);
++        }
++        if (info.historyHardTrimmed) {
++          sawTrim = true;
++          frozen = images;
++          frozenTurns = info.collapsedTurns;
++        }
++      }
++      expect(sawTrim).toBe(true);
++    },
++    300_000,
++  );
++
++  it('persists the pinned step across a restart', () => {
++    noteHistoryRequest('sess-a', 1_000_000);
++    recordHardTrimStep('sess-a', 20);
++    const saved = serializeSessionState(1_000_000);
++    resetSessionState();
++    expect(restoreSessionState(saved, 1_000_500)).toBe(1);
++    expect(noteHistoryRequest('sess-a', 1_001_000).pinnedFreezeStep).toBe(20);
++    recordHardTrimStep('sess-a', undefined);
++    expect(noteHistoryRequest('sess-a', 1_002_000).pinnedFreezeStep).toBe(0);
++  });
++});
+diff --git a/tests/session-state-persistence.test.ts b/tests/session-state-persistence.test.ts
+index 67776d8..e240aa5 100644
+--- a/tests/session-state-persistence.test.ts
++++ b/tests/session-state-persistence.test.ts
+@@ -80,7 +80,7 @@ describe('restart round-trip', () => {
+     // The next request after the restart keeps the floor and stays warm: the
+     // provider said a cache exists, so re-cutting the grid is NOT free.
+     const state = noteHistoryRequest('sess-a', T0 + 20_000);
+-    expect(state).toEqual({ cold: false, minFreezeStep: 640 });
++    expect(state).toEqual({ cold: false, minFreezeStep: 640, pinnedFreezeStep: 0 });
+   });
+ 
+   it('a session the file does not know stays unknown (= warm, no floor)', () => {
+@@ -90,7 +90,7 @@ describe('restart round-trip', () => {
+     flushSessionState();
+     resetSessionState();
+     configureSessionStateStore(disk, T0);
+-    expect(noteHistoryRequest('sess-b', T0)).toEqual({ cold: false, minFreezeStep: 0 });
++    expect(noteHistoryRequest('sess-b', T0)).toEqual({ cold: false, minFreezeStep: 0, pinnedFreezeStep: 0 });
+   });
+ 
+   it('records already in memory win over the file', () => {
+-- 
+2.43.0
+
