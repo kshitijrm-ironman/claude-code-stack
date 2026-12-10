@@ -228,6 +228,9 @@ npx ccusage@latest daily    # baseline before/after
 # --- repo skills (normal, non-admin PowerShell) ---
 powershell -ExecutionPolicy Bypass -File .\scripts\install-skills.ps1
 
+# --- pxguard: cache-cliff warning (normal, non-admin PowerShell) ---
+powershell -ExecutionPolicy Bypass -File .\scripts\install-pxguard.ps1
+
 # --- open a NEW terminal before starting claude: winget/pip PATH changes
 #     only reach processes started after them (else the RTK hook fails
 #     with "rtk: command not found") ---
@@ -397,6 +400,21 @@ Claude Code afterwards.
 |---|---|
 | `desktop-com-automation` | Excel, Word, PowerPoint, Outlook and AutoCAD through COM (xlwings / pywin32). Isolated instances for new work; backup + read-back verification when working on files you have open. Needs `xlwings` and `pywin32` (Anaconda ships both). First run per machine: `python skills\desktop-com-automation\scripts\selftest.py --word`. |
 
+### pxguard (`tools/pxguard/`)
+
+Warns before a long session hits pxpipe's cache cliff, where pxpipe stops imaging
+the history and the whole context is written to the prompt cache again
+([`docs/cache-cliff.md`](docs/cache-cliff.md)). Adds a status line and a prompt
+hook; reads pxpipe's log, changes nothing in the request path.
+
+```powershell
+git pull
+powershell -ExecutionPolicy Bypass -File .\scripts\install-pxguard.ps1
+```
+
+Run from a normal (non-admin) PowerShell, then restart Claude Code. Details and
+thresholds: [`tools/pxguard/README.md`](tools/pxguard/README.md).
+
 ---
 
 ## Verifying
@@ -426,6 +444,7 @@ Expected:
 - [`docs/troubleshooting.md`](docs/troubleshooting.md) — symptoms → fixes
 - [`docs/updating.md`](docs/updating.md) — upgrading each component safely
 - [`docs/pipeline.md`](docs/pipeline.md) — full request/response path with token reduction at each hop
+- [`docs/cache-cliff.md`](docs/cache-cliff.md) — why long sessions can rewrite the whole prompt cache, and how pxguard warns first
 
 ---
 
