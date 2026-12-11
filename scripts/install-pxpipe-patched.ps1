@@ -61,20 +61,58 @@ function Get-PortOwner {
     return 0
 }
 
-$owner = Get-PortOwner
-if ($owner -gt 0) {
-    Write-Host "==> Stopping pxpipe (pid $owner on port $port)"
-    Stop-Process -Id $owner -Force
-    for ($i = 0; $i -lt 20 -and (Get-PortOwner) -gt 0; $i++) { Start-Sleep -Milliseconds 500 }
-    if ((Get-PortOwner) -gt 0) { throw "pxpipe is still listening on $port; not installing." }
-} else {
-    Write-Host "==> pxpipe is not running on port $port"
+$pkgDir = Join-Path $env:APPDATA 'npm\node_modules\pxpipe-proxy'
+
+# Every process that has the package folder open blocks npm's rename (EBUSY).
+# The port owner is only one of them: the VBS launcher can leave a second node,
+# and an older pxpipe instance that lost the port race may still be alive.
+function Get-PxpipeProcesses {
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.ProcessId -ne $PID -and
+        -not ($_.CommandLine -and $_.CommandLine -match 'install-pxpipe-patched') -and (
+            ($_.CommandLine -and $_.CommandLine -match 'pxpipe') -or
+            ($_.ExecutablePath -and $_.ExecutablePath -like "$pkgDir*"))
+    }
 }
 
+function Stop-Pxpipe {
+    $owner = Get-PortOwner
+    if ($owner -gt 0) {
+        Write-Host "==> Stopping pxpipe (pid $owner on port $port)"
+        Stop-Process -Id $owner -Force -ErrorAction SilentlyContinue
+    } else {
+        Write-Host "==> pxpipe is not listening on port $port"
+    }
+    foreach ($p in @(Get-PxpipeProcesses)) {
+        Write-Host ("==> Stopping pid {0} {1}: {2}" -f $p.ProcessId, $p.Name, $p.CommandLine)
+        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    for ($i = 0; $i -lt 20 -and ((Get-PortOwner) -gt 0 -or @(Get-PxpipeProcesses).Count -gt 0); $i++) {
+        Start-Sleep -Milliseconds 500
+    }
+    if ((Get-PortOwner) -gt 0) { throw "pxpipe is still listening on $port; not installing." }
+}
+
+Stop-Pxpipe
+
 Write-Host "==> Installing $label"
-$installOk = $true
-& npm install -g $target
-if ($LASTEXITCODE -ne 0) { $installOk = $false }
+$installOk = $false
+for ($attempt = 1; $attempt -le 3 -and -not $installOk; $attempt++) {
+    if ($attempt -gt 1) {
+        # Antivirus or the search indexer can hold the folder for a few seconds.
+        Write-Host "==> npm failed (attempt $($attempt - 1) of 3); waiting 5 s and retrying"
+        Start-Sleep -Seconds 5
+        Stop-Pxpipe
+    }
+    & npm install -g $target
+    if ($LASTEXITCODE -eq 0) { $installOk = $true }
+}
+if (-not $installOk) {
+    Write-Host '[info] processes still mentioning pxpipe:'
+    $left = @(Get-PxpipeProcesses)
+    if ($left.Count -eq 0) { Write-Host '       none - the lock is held by something else (an Explorer or terminal window open in that folder, antivirus, an editor)' }
+    foreach ($p in $left) { Write-Host ("       pid {0} {1}: {2}" -f $p.ProcessId, $p.Name, $p.CommandLine) }
+}
 
 # Start pxpipe again whether or not npm succeeded: a failed install leaves the
 # previous build in place, and Claude Code needs the proxy either way.
